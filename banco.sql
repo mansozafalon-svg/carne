@@ -9,7 +9,7 @@ revoke all on schema privado from public, anon, authenticated;
 
 create table privado.acessos (
   id text primary key, nome text not null, papel text not null check (papel in ('master','adm')),
-  chave text, codigo text, codigo_ate timestamptz
+  chave text, primeira_ate timestamptz -- até quando a primeira senha digitada vira a senha da pessoa
 );
 create table privado.sessoes (
   token text primary key, acesso text not null references privado.acessos on delete cascade,
@@ -93,56 +93,45 @@ end $$;
 create function privado.chave_fraca(p_acesso text, p_chave text) returns boolean language sql immutable set search_path = '' as $$
   select length(coalesce(p_chave, '')) < 8 or length(p_chave) > 64 or p_chave !~ '[A-Za-z]' or p_chave !~ '[0-9]' or lower(p_chave) like '%' || p_acesso || '%' $$;
 
-create function privado.novo_codigo(p_acesso text) returns text language plpgsql security definer set search_path = '' as $$
-declare c text := upper(encode(extensions.gen_random_bytes(5), 'hex'));
-begin
-  update privado.acessos set codigo = privado.embaralha(c), codigo_ate = now() + interval '7 days' where id = p_acesso;
-  return c;
-end $$;
-
 -- ---------- entrada ----------
 -- as respostas de erro voltam como dado, e não como exceção, para a contagem de tentativas ficar gravada
-create function public.carne_entrar(p_quem text, p_chave text) returns jsonb language plpgsql security definer set search_path = '' as $$
+create function public.carne_entrar(p_quem text, p_chave text, p_nova boolean default false) returns jsonb language plpgsql security definer set search_path = '' as $$
 declare a privado.acessos;
 begin
-  select * into a from privado.acessos where id = p_quem;
+  select * into a from privado.acessos where id = p_quem for update;
   if a.id is null then return jsonb_build_object('erro', 'CHAVE'); end if;
   if privado.travado(a.id) then return jsonb_build_object('erro', 'TRAVADO'); end if;
-  if a.chave is null then return jsonb_build_object('erro', 'SEM_CHAVE'); end if;
+  if a.chave is null then
+    if a.primeira_ate is null or a.primeira_ate < now() then return jsonb_build_object('erro', 'SEM_CHAVE'); end if;
+    if privado.chave_fraca(a.id, p_chave) then return jsonb_build_object('erro', 'FRACA'); end if;
+    if not coalesce(p_nova, false) then return jsonb_build_object('erro', 'PRIMEIRA'); end if;
+    update privado.acessos set chave = extensions.crypt(p_chave, extensions.gen_salt('bf', 10)), primeira_ate = null where id = a.id;
+    perform privado.anota(a.nome, 'criou a senha');
+    return privado.abre_sessao(a.id);
+  end if;
   if a.chave <> extensions.crypt(left(coalesce(p_chave, ''), 64), a.chave) then
     perform privado.errou(a.id); return jsonb_build_object('erro', 'CHAVE');
   end if;
   return privado.abre_sessao(a.id);
 end $$;
 
-create function public.carne_criar_chave(p_quem text, p_codigo text, p_chave text) returns jsonb language plpgsql security definer set search_path = '' as $$
-declare a privado.acessos;
-begin
-  select * into a from privado.acessos where id = p_quem;
-  if a.id is null then return jsonb_build_object('erro', 'CODIGO'); end if;
-  if privado.travado(a.id) then return jsonb_build_object('erro', 'TRAVADO'); end if;
-  if a.codigo is null or a.codigo_ate < now() or a.codigo <> privado.embaralha(upper(regexp_replace(coalesce(p_codigo, ''), '[^0-9A-Za-z]', '', 'g'))) then
-    perform privado.errou(a.id); return jsonb_build_object('erro', 'CODIGO');
-  end if;
-  if privado.chave_fraca(a.id, p_chave) then return jsonb_build_object('erro', 'FRACA'); end if;
-  update privado.acessos set chave = extensions.crypt(p_chave, extensions.gen_salt('bf', 10)), codigo = null, codigo_ate = null where id = a.id;
-  delete from privado.sessoes where acesso = a.id;
-  perform privado.anota(a.nome, 'criou a chave de acesso');
-  return privado.abre_sessao(a.id);
-end $$;
-
 create function public.carne_sair(p_token text) returns void language sql security definer set search_path = '' as
 $$ delete from privado.sessoes where token = privado.embaralha(coalesce(p_token, '')) $$;
 
--- o master gera código para qualquer pessoa; o adm, só para trocar a própria chave
-create function public.carne_gerar_codigo(p_token text, p_quem text) returns text language plpgsql security definer set search_path = '' as $$
+-- o master define a senha de qualquer pessoa; o adm, só a própria
+create function public.carne_definir_senha(p_token text, p_quem text, p_senha text) returns jsonb language plpgsql security definer set search_path = '' as $$
 declare a privado.acessos := privado.quem(p_token); b privado.acessos;
 begin
   if a.papel <> 'master' and p_quem is distinct from a.id then raise exception 'SO_MASTER'; end if;
   select * into b from privado.acessos where id = p_quem;
   if b.id is null then raise exception 'INVALIDO'; end if;
-  perform privado.anota(a.nome, 'gerou um código de acesso para ' || b.nome);
-  return privado.novo_codigo(b.id);
+  if privado.chave_fraca(b.id, p_senha) then return jsonb_build_object('erro', 'FRACA'); end if;
+  update privado.acessos set chave = extensions.crypt(p_senha, extensions.gen_salt('bf', 10)), primeira_ate = null where id = b.id;
+  delete from privado.sessoes where acesso = b.id;
+  delete from privado.tentativas where acesso = b.id;
+  perform privado.anota(a.nome, case when a.id = b.id then 'trocou a própria senha' else 'definiu a senha de ' || b.nome end);
+  if a.id = b.id then return privado.abre_sessao(a.id); end if;
+  return '{}';
 end $$;
 
 -- só o master: corta o acesso da outra pessoa na hora
@@ -151,7 +140,7 @@ declare a privado.acessos := privado.quem(p_token);
 begin
   if a.papel <> 'master' then raise exception 'SO_MASTER'; end if;
   if p_quem = a.id then raise exception 'INVALIDO'; end if;
-  update privado.acessos set chave = null, codigo = null where id = p_quem;
+  update privado.acessos set chave = null, primeira_ate = null where id = p_quem;
   delete from privado.sessoes where acesso = p_quem;
   perform privado.anota(a.nome, 'cortou o acesso de ' || p_quem);
 end $$;
@@ -161,7 +150,7 @@ declare a privado.acessos := privado.quem(p_token);
 begin
   if a.papel <> 'master' then raise exception 'SO_MASTER'; end if;
   return jsonb_build_object(
-    'acessos', (select jsonb_agg(jsonb_build_object('id', x.id, 'nome', x.nome, 'papel', x.papel, 'ativo', x.chave is not null, 'codigo', x.codigo is not null and x.codigo_ate > now()) order by x.papel desc) from privado.acessos x),
+    'acessos', (select jsonb_agg(jsonb_build_object('id', x.id, 'nome', x.nome, 'papel', x.papel, 'ativo', x.chave is not null) order by x.papel desc) from privado.acessos x),
     'historico', (select coalesce(jsonb_agg(jsonb_build_object('quando', h.quando, 'quem', h.quem, 'texto', h.texto) order by h.id desc), '[]') from (select * from privado.historico order by id desc limit 60) h));
 end $$;
 
